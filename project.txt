@@ -1,0 +1,138 @@
+﻿Project Specification: Node.js OAuth2 & OIDC Provider (MVP)
+1. Project Overview
+Objective: Build a production-ready MVP of an OAuth2.0 and OpenID Connect (OIDC) Identity Provider (IdP).
+Core Functionality:
+1. Identity Provider (IdP): Centralized user management with strict role separation.
+2. Developer Portal: A restricted dashboard where only users with the developer role can register "Clients", manage secrets, and view analytics.
+3. SSO (Single Sign-On): Standard users can sign up/login to authorize external apps but are strictly blocked from accessing the Developer Dashboard.
+2. Tech Stack
+* Backend: Node.js, Express.js
+* Database: MySQL (using mysql2 or sequelize ORM)
+* Security: bcrypt (hashing), jsonwebtoken (JWTs), crypto (PKCE).
+* Frontend: React (Vite) + Tailwind CSS.
+* Key Management: node-jose (JWKS).
+3. Database Schema (MySQL)
+We need four core tables. Note the update to the users table for role separation.
+A. users (Resource Owners & Developers)
+Stores all accounts. The role column dictates access level.
+CREATE TABLE users (
+   id CHAR(36) PRIMARY KEY DEFAULT (UUID()),
+   email VARCHAR(255) UNIQUE NOT NULL,
+   password_hash VARCHAR(255) NOT NULL,
+   full_name VARCHAR(100),
+   role ENUM('developer', 'user') DEFAULT 'user', -- CRITICAL: Segregates access
+   email_verified BOOLEAN DEFAULT FALSE,
+   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+B. oauth_clients (The Registered Apps)
+Stores the applications allowed to ask for tokens.
+CREATE TABLE oauth_clients (
+   client_id CHAR(36) PRIMARY KEY DEFAULT (UUID()),
+   client_secret VARCHAR(255) NOT NULL, -- Hashed
+   client_name VARCHAR(100) NOT NULL,
+   owner_user_id CHAR(36) NOT NULL, -- Must link to a user with role='developer'
+   redirect_uris TEXT NOT NULL,
+   logo_url VARCHAR(255),
+   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+   FOREIGN KEY (owner_user_id) REFERENCES users(id)
+);
+
+C. auth_codes (Temporary Artifacts)
+CREATE TABLE auth_codes (
+   code VARCHAR(255) PRIMARY KEY,
+   client_id CHAR(36) NOT NULL,
+   user_id CHAR(36) NOT NULL,
+   redirect_uri VARCHAR(255) NOT NULL,
+   scope VARCHAR(255),
+   code_challenge VARCHAR(255),
+   code_challenge_method VARCHAR(10) DEFAULT 'S256',
+   expires_at TIMESTAMP NOT NULL,
+   used BOOLEAN DEFAULT FALSE
+);
+
+D. tokens (Access & Refresh Tokens)
+CREATE TABLE tokens (
+   id INT AUTO_INCREMENT PRIMARY KEY,
+   access_token VARCHAR(1024) NOT NULL,
+   refresh_token VARCHAR(255) UNIQUE,
+   client_id CHAR(36) NOT NULL,
+   user_id CHAR(36) NOT NULL,
+   scope VARCHAR(255),
+   expires_at TIMESTAMP NOT NULL,
+   revoked BOOLEAN DEFAULT FALSE
+);
+
+4. API Endpoints Specification
+Group 1: The Developer Portal API (Restricted)
+Strictly for users where role === 'developer'. Middleware requireDeveloperRole must be applied.
+* POST /api/dashboard/register
+   * Logic: Create user, force set role = 'developer'.
+* POST /api/dashboard/login
+   * Logic: Authenticate password. Check: if (user.role !== 'developer') return 403 Forbidden. Issue a specific "Dashboard Session" token.
+* POST /api/clients
+   * Middleware: Verify Dashboard Session & Developer Role.
+   * Logic: Create new OAuth Client linked to this developer.
+* GET /api/clients
+   * Logic: List apps owned by this developer.
+Group 2: The OAuth2 / OIDC Endpoints (Public/User Facing)
+Used by Client Apps and Standard Users.
+1. User Authentication (Standard Users)
+* POST /auth/signup
+   * Purpose: Registration for end-users coming from client apps.
+   * Logic: Create user, force set role = 'user'. CANNOT create developers here.
+* GET /auth/login (The Page) & POST /auth/login (The Action)
+   * Logic: Standard login. Works for both roles, but only establishes identity for SSO, not dashboard access.
+2. Authorization Endpoint (GET /oauth/authorize)
+* Input: client_id, redirect_uri, response_type=code, ...
+* Logic:
+   1. Validate client_id.
+   2. Check User Session.
+   3. Consent: Show "App X wants to access your profile".
+   4. Generate auth_code.
+3. Token Endpoint (POST /oauth/token)
+* Input: grant_type=authorization_code, code, client_secret, ...
+* Logic:
+   1. Verify Code & Secret.
+   2. Verify PKCE.
+   3. Issue JWTs (Access/ID/Refresh).
+   4. Security: Include aud claim.
+4. JWKS & UserInfo
+* Standard endpoints (/.well-known/jwks.json, /oauth/userinfo).
+5. Frontend Structure (React)
+To achieve the separation of Developers vs. End Users, we will structure the React app with distinct routes and components.
+A. Developer Portal (The "Admin" Side)
+Routes: /developer/*
+Target Audience: People building apps on your platform.
+1. DeveloperRegisterPage.jsx
+   * Route: /developer/signup
+   * Action: Calls POST /api/dashboard/register.
+   * Result: Creates user with role: 'developer'.
+2. DeveloperLoginPage.jsx
+   * Route: /developer/login
+   * Action: Calls POST /api/dashboard/login.
+   * Result: Redirects to /developer/dashboard.
+3. Dashboard.jsx
+   * Route: /developer/dashboard
+   * Guard: Checks for Dashboard Session.
+   * Content: List clients, create new clients.
+B. SSO Identity Provider (The "User" Side)
+Routes: /auth/*
+Target Audience: End users of Client Apps (e.g., "Client 1").
+1. UserRegisterPage.jsx
+   * Route: /auth/signup
+   * Context: Usually reached via "Create Account" link on the SSO Login page.
+   * Action: Calls POST /auth/signup.
+   * Result: Creates user with role: 'user'. Backend hardcodes this to 'user' role regardless of input.
+2. UserLoginPage.jsx
+   * Route: /auth/login
+   * Context: Redirected here when a user tries to access a Client App.
+   * Action: Authenticates user. If successful, redirects back to the Client App with an auth_code.
+3. ConsentPage.jsx
+   * Route: /auth/consent
+   * Context: Shown after login if the user hasn't approved the app yet.
+6. Security Implementation Notes
+1. Role Enforcement: The most critical check is in the POST /api/dashboard/login API. Even if a standard user guesses the URL, the API must reject the login if role != 'developer'.
+2. Audience (aud) Isolation: Access Tokens must contain an aud claim matching the Client ID or Resource Server.
+3. Client Secrets: Hashed (bcrypt). Shown once.
+4. PKCE: Mandatory for public clients.
